@@ -1,0 +1,27 @@
+{
+  "disasters": [
+    { "type": "flood",      "requirements": ["Admin", "Rescue", "Water", "Food", "Medical", "Sleeper", "Dump", "Loader", "Laundry", "Security"] },
+    { "type": "fire",       "requirements": ["Admin", "Ashout", "Food", "Medical", "Sleeper", "Laundry", "Security", "Water"] },
+    { "type": "wildfire",   "requirements": ["Admin", "Ashout", "Food", "Medical", "Sleeper", "Laundry", "Security", "Water", "Rescue"] },
+    { "type": "hurricane",  "requirements": ["Admin", "Rescue", "Water", "Food", "Medical", "Sleeper", "Dump", "Loader", "Laundry", "Security", "Heater"] },
+    { "type": "tornado",    "requirements": ["Admin", "Rescue", "Dump", "Food", "Medical", "Sleeper", "Loader", "Laundry", "Security"] },
+    { "type": "earthquake", "requirements": ["Admin", "Rescue", "Water", "Food", "Medical", "Sleeper", "Dump", "Loader", "Security"] },
+    { "type": "tsunami",    "requirements": ["Admin", "Rescue", "Water", "Food", "Medical", "Sleeper", "Dump", "Security"] },
+    { "type": "drought",    "requirements": ["Admin", "Water", "Food", "Medical", "Security"] },
+    { "type": "blizzard",   "requirements": ["Admin", "Heater", "Food", "Medical", "Sleeper", "Laundry", "Security"] }
+  ],
+  "resources": [
+    { "name": "Admin",    "category": "command",   "servesPerUnit": 1000, "unitCostUsd": 4500,  "onHandUnits": 6 },
+    { "name": "Rescue",   "category": "lifesaving", "servesPerUnit": 60,   "unitCostUsd": 12000, "onHandUnits": 8 },
+    { "name": "Medical",  "category": "lifesaving", "servesPerUnit": 75,   "unitCostUsd": 9500,  "onHandUnits": 10 },
+    { "name": "Water",    "category": "supply",     "servesPerUnit": 15,   "unitCostUsd": 350,   "onHandUnits": 200 },
+    { "name": "Food",     "category": "supply",     "servesPerUnit": 50,   "unitCostUsd": 600,   "onHandUnits": 120 },
+    { "name": "Sleeper",  "category": "shelter",    "servesPerUnit": 8,    "unitCostUsd": 2200,  "onHandUnits": 40 },
+    { "name": "Heater",   "category": "shelter",    "servesPerUnit": 25,   "unitCostUsd": 800,   "onHandUnits": 30 },
+    { "name": "Laundry",  "category": "sanitation", "servesPerUnit": 18,   "unitCostUsd": 1500,  "onHandUnits": 25 },
+    { "name": "Dump",     "category": "logistics",  "servesPerUnit": 30,   "unitCostUsd": 3200,  "onHandUnits": 15 },
+    { "name": "Loader",   "category": "logistics",  "servesPerUnit": 85,   "unitCostUsd": 5800,  "onHandUnits": 7 },
+    { "name": "Ashout",   "category": "cleanup",    "servesPerUnit": 40,   "unitCostUsd": 2600,  "onHandUnits": 5 },
+    { "name": "Security", "category": "safety",     "servesPerUnit": 20,   "unitCostUsd": 1800,  "onHandUnits": 35 }
+  ]
+}

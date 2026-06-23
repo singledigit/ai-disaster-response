@@ -1,0 +1,11 @@
+.aws-sam/
+node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.env.local
+frontend/.env.local
+samconfig.yaml
+samconfig.local.yaml

@@ -1,0 +1,24 @@
+version: 0.1
+default:
+  global:
+    parameters:
+      stack_name: df-rescue
+      region: us-west-2        # change to your preferred region
+      profile: default         # AWS CLI profile to use
+  build:
+    parameters:
+      cached: true
+      parallel: true
+      use_container: false     # use --no-use-container on macOS for arm64 layer
+  deploy:
+    parameters:
+      capabilities: CAPABILITY_IAM
+      resolve_s3: true
+      s3_prefix: df-rescue
+      confirm_changeset: true
+      fail_on_empty_changeset: false
+      parameter_overrides: "CensusApiKey=YOUR_CENSUS_API_KEY_HERE"
+      # Free Census API key: https://api.census.gov/data/key_signup.html
+  sync:
+    parameters:
+      watch: false

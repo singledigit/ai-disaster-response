@@ -1,0 +1,293 @@
+{
+  "Comment": "DF-Rescue durable orchestrator. Coordinates nondeterministic LLM agents and deterministic data tools into one resumable, auditable disaster-response plan.",
+  "QueryLanguage": "JSONata",
+  "StartAt": "MarkRunning",
+  "States": {
+    "MarkRunning": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Arguments": {
+        "TableName": "${ResultsTableName}",
+        "Key": { "incidentId": { "S": "{% $states.input.incidentId %}" } },
+        "UpdateExpression": "SET #s = :s, phase = :p, updatedAt = :t",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": {
+          ":s": { "S": "RUNNING" },
+          ":p": { "S": "triage" },
+          ":t": { "S": "{% $now() %}" }
+        }
+      },
+      "Assign": {
+        "incidentId": "{% $states.input.incidentId %}",
+        "report": "{% $states.input.report %}"
+      },
+      "Output": "{% $states.input %}",
+      "Next": "TriageAgent"
+    },
+
+    "TriageAgent": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "${TriageAgentArn}",
+        "Payload": {
+          "incidentId": "{% $incidentId %}",
+          "report": "{% $report %}"
+        }
+      },
+      "Assign": { "triage": "{% $states.result.Payload %}" },
+      "Output": "{% $states.input %}",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.TooManyRequestsException", "Lambda.ServiceException", "States.TaskFailed"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "HandleError" }],
+      "Next": "RecordTriage"
+    },
+
+    "RecordTriage": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Arguments": {
+        "TableName": "${ResultsTableName}",
+        "Key": { "incidentId": { "S": "{% $incidentId %}" } },
+        "UpdateExpression": "SET phase = :p, triage = :v, updatedAt = :t",
+        "ExpressionAttributeValues": {
+          ":p": { "S": "geocode" },
+          ":v": { "S": "{% $string($triage) %}" },
+          ":t": { "S": "{% $now() %}" }
+        }
+      },
+      "Output": "{% $states.input %}",
+      "Next": "Geocode"
+    },
+
+    "Geocode": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "${GeocodeToolArn}",
+        "Payload": { "location": "{% $triage.location %}" }
+      },
+      "Assign": { "geo": "{% $states.result.Payload %}" },
+      "Output": "{% $states.input %}",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "HandleError" }],
+      "Next": "GatherIntel"
+    },
+
+    "GatherIntel": {
+      "Type": "Parallel",
+      "Output": "{% $states.input %}",
+      "Assign": {
+        "weather": "{% $states.result[0] %}",
+        "population": "{% $states.result[1] %}",
+        "history": "{% $states.result[2] %}"
+      },
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "HandleError" }],
+      "Branches": [
+        {
+          "StartAt": "WeatherTool",
+          "States": {
+            "WeatherTool": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "${WeatherToolArn}",
+                "Payload": { "stateCode": "{% $geo.stateCode %}", "area": "{% $geo.county %}" }
+              },
+              "Output": "{% $states.result.Payload %}",
+              "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2 }],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "PopulationTool",
+          "States": {
+            "PopulationTool": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "${PopulationToolArn}",
+                "Payload": {
+                  "stateFips": "{% $geo.stateFips %}",
+                  "countyFips": "{% $geo.countyFips %}",
+                  "placeFips": "{% $geo.placeFips %}",
+                  "place": "{% $geo.place %}"
+                }
+              },
+              "Output": "{% $states.result.Payload %}",
+              "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2 }],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "HistoryAgent",
+          "States": {
+            "HistoryAgent": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Arguments": {
+                "FunctionName": "${HistoryAgentArn}",
+                "Payload": {
+                  "disasterType": "{% $triage.disasterType %}",
+                  "stateCode": "{% $geo.stateCode %}",
+                  "county": "{% $geo.county %}",
+                  "place": "{% $geo.place %}"
+                }
+              },
+              "Output": "{% $states.result.Payload %}",
+              "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2 }],
+              "End": true
+            }
+          }
+        }
+      ],
+      "Next": "RecordIntel"
+    },
+
+    "RecordIntel": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Arguments": {
+        "TableName": "${ResultsTableName}",
+        "Key": { "incidentId": { "S": "{% $incidentId %}" } },
+        "UpdateExpression": "SET phase = :p, #g = :g, #w = :w, #pop = :pop, #h = :h, updatedAt = :t",
+        "ExpressionAttributeNames": {
+          "#g": "geo",
+          "#w": "weather",
+          "#pop": "population",
+          "#h": "history"
+        },
+        "ExpressionAttributeValues": {
+          ":p": { "S": "resources" },
+          ":g": { "S": "{% $string($geo) %}" },
+          ":w": { "S": "{% $string($weather) %}" },
+          ":pop": { "S": "{% $string($population) %}" },
+          ":h": { "S": "{% $string($history) %}" },
+          ":t": { "S": "{% $now() %}" }
+        }
+      },
+      "Output": "{% $states.input %}",
+      "Next": "ResourceCostTool"
+    },
+
+    "ResourceCostTool": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "${ResourcesToolArn}",
+        "Payload": {
+          "disasterType": "{% $triage.disasterType %}",
+          "affectedPopulation": "{% $population.affectedPopulation %}",
+          "severity": "{% $triage.severity %}"
+        }
+      },
+      "Assign": { "resources": "{% $states.result.Payload %}" },
+      "Output": "{% $states.input %}",
+      "Retry": [{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2 }],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "HandleError" }],
+      "Next": "RecordResources"
+    },
+
+    "RecordResources": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Arguments": {
+        "TableName": "${ResultsTableName}",
+        "Key": { "incidentId": { "S": "{% $incidentId %}" } },
+        "UpdateExpression": "SET phase = :p, #r = :r, updatedAt = :t",
+        "ExpressionAttributeNames": { "#r": "resources" },
+        "ExpressionAttributeValues": {
+          ":p": { "S": "planning" },
+          ":r": { "S": "{% $string($resources) %}" },
+          ":t": { "S": "{% $now() %}" }
+        }
+      },
+      "Output": "{% $states.input %}",
+      "Next": "PlannerAgent"
+    },
+
+    "PlannerAgent": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "${PlannerAgentArn}",
+        "Payload": {
+          "report": "{% $report %}",
+          "triage": "{% $triage %}",
+          "geo": "{% $geo %}",
+          "weather": "{% $weather %}",
+          "population": "{% $population %}",
+          "history": "{% $history %}",
+          "resources": "{% $resources %}"
+        }
+      },
+      "Assign": { "plan": "{% $states.result.Payload %}" },
+      "Output": "{% $states.input %}",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.TooManyRequestsException", "Lambda.ServiceException", "States.TaskFailed"],
+          "IntervalSeconds": 3,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [{ "ErrorEquals": ["States.ALL"], "Next": "HandleError" }],
+      "Next": "Finalize"
+    },
+
+    "Finalize": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Arguments": {
+        "TableName": "${ResultsTableName}",
+        "Key": { "incidentId": { "S": "{% $incidentId %}" } },
+        "UpdateExpression": "SET #s = :s, phase = :p, #pl = :pl, updatedAt = :t",
+        "ExpressionAttributeNames": {
+          "#s": "status",
+          "#pl": "plan"
+        },
+        "ExpressionAttributeValues": {
+          ":s": { "S": "COMPLETE" },
+          ":p": { "S": "done" },
+          ":pl": { "S": "{% $string($plan) %}" },
+          ":t": { "S": "{% $now() %}" }
+        }
+      },
+      "Output": "{% $states.input %}",
+      "End": true
+    },
+
+    "HandleError": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Arguments": {
+        "TableName": "${ResultsTableName}",
+        "Key": { "incidentId": { "S": "{% $incidentId %}" } },
+        "UpdateExpression": "SET #s = :s, phase = :p, errorInfo = :e, updatedAt = :t",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": {
+          ":s": { "S": "FAILED" },
+          ":p": { "S": "error" },
+          ":e": { "S": "{% $string($states.input) %}" },
+          ":t": { "S": "{% $now() %}" }
+        }
+      },
+      "End": true
+    }
+  }
+}

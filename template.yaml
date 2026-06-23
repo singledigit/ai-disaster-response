@@ -1,0 +1,519 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  DF-Rescue - Multi-agent disaster response planner.
+  A Lambda Durable Function orchestrates nondeterministic LLM agents and
+  deterministic data tools. Real-time progress is pushed via AppSync Events
+  (no polling). POST /incidents directly invokes the durable orchestrator
+  via API Gateway async integration — no intake Lambda. Final results are
+  persisted to DynamoDB for historical value.
+
+Parameters:
+  BedrockModelId:
+    Type: String
+    Default: us.anthropic.claude-sonnet-4-6
+  NovaModelId:
+    Type: String
+    Default: us.amazon.nova-pro-v1:0
+  LogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues: [DEBUG, INFO, WARNING, ERROR]
+  CensusApiKey:
+    Type: String
+    Default: ""
+    Description: US Census Bureau API key (free at api.census.gov/data/key_signup.html)
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Architectures: [arm64]
+    Timeout: 30
+    MemorySize: 512
+    Tracing: Active
+    Environment:
+      Variables:
+        POWERTOOLS_SERVICE_NAME: df-rescue
+        POWERTOOLS_LOG_LEVEL: !Ref LogLevel
+        LOG_LEVEL: !Ref LogLevel
+
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # Shared Lambda layer: Strands SDK + Durable SDK
+  # ---------------------------------------------------------------------------
+  DependenciesLayer:
+    Type: AWS::Serverless::LayerVersion
+    Metadata:
+      BuildMethod: python3.14
+      BuildArchitecture: arm64
+    Properties:
+      LayerName: df-rescue-deps
+      Description: Strands Agents SDK, Durable Execution SDK, and runtime deps.
+      ContentUri: src/layers/strands
+      CompatibleRuntimes: [python3.14]
+      CompatibleArchitectures: [arm64]
+      RetentionPolicy: Delete
+
+  # ---------------------------------------------------------------------------
+  # Auth: Cognito User Pool — admin-only, no self-signup
+  # ---------------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "df-rescue-${AWS::StackName}"
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+        InviteMessageTemplate:
+          EmailMessage: "Your DF-Rescue account ({username}) has been created. Your temporary password is {####}. You will be required to change it on first login."
+          EmailSubject: "DF-Rescue — Your temporary password"
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 12
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      MfaConfiguration: "OFF"
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "df-rescue-spa-${AWS::StackName}"
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      AccessTokenValidity: 8
+      IdTokenValidity: 8
+      RefreshTokenValidity: 1
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+      PreventUserExistenceErrors: ENABLED
+
+  # ---------------------------------------------------------------------------
+  # AppSync Event API — real-time push to browser, no connection bookkeeping
+  #
+  # Auth strategy:
+  #   connections/subscriptions: Cognito JWT (browser uses its IdToken)
+  #   publish:                   AWS_IAM (orchestrator Lambda publishes via SigV4)
+  # ---------------------------------------------------------------------------
+  EventApi:
+    Type: AWS::AppSync::Api
+    Properties:
+      Name: !Sub "df-rescue-events-${AWS::StackName}"
+      EventConfig:
+        AuthProviders:
+          - AuthType: AMAZON_COGNITO_USER_POOLS
+            CognitoConfig:
+              UserPoolId: !Ref UserPool
+              AwsRegion: !Ref AWS::Region
+          - AuthType: AWS_IAM
+        ConnectionAuthModes:
+          - AuthType: AMAZON_COGNITO_USER_POOLS
+        DefaultPublishAuthModes:
+          - AuthType: AWS_IAM
+        DefaultSubscribeAuthModes:
+          - AuthType: AMAZON_COGNITO_USER_POOLS
+
+  # Channel namespace: /incidents — each incident gets channel /incidents/{id}
+  IncidentsNamespace:
+    Type: AWS::AppSync::ChannelNamespace
+    Properties:
+      ApiId: !GetAtt EventApi.ApiId
+      Name: incidents
+      PublishAuthModes:
+        - AuthType: AWS_IAM
+      SubscribeAuthModes:
+        - AuthType: AMAZON_COGNITO_USER_POOLS
+
+  # ---------------------------------------------------------------------------
+  # Data stores
+  # ---------------------------------------------------------------------------
+  ReferenceTable:
+    Type: AWS::Serverless::SimpleTable
+    Properties:
+      PrimaryKey:
+        Name: pk
+        Type: String
+
+  # Historical record — written once at COMPLETE/FAILED. Not used for polling.
+  ResultsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: incidentId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: incidentId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ---------------------------------------------------------------------------
+  # Deterministic data tools
+  # ---------------------------------------------------------------------------
+  GeocodeToolFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/tools/geocode
+      Handler: app.handler
+
+  WeatherToolFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/tools/weather
+      Handler: app.handler
+
+  PopulationToolFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/tools/population
+      Handler: app.handler
+      Environment:
+        Variables:
+          CENSUS_API_KEY: !Ref CensusApiKey
+
+  ResourcesToolFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/tools/resources
+      Handler: app.handler
+      Environment:
+        Variables:
+          REFERENCE_TABLE_NAME: !Ref ReferenceTable
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ReferenceTable
+
+  # ---------------------------------------------------------------------------
+  # LLM Agents (Strands + Bedrock)
+  # ---------------------------------------------------------------------------
+  TriageAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/agents/triage
+      Handler: app.handler
+      Timeout: 60
+      MemorySize: 1024
+      Layers: [!Ref DependenciesLayer]
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref NovaModelId
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+              Resource: "*"
+
+  HistoryAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/agents/history
+      Handler: app.handler
+      Timeout: 90
+      MemorySize: 1024
+      Layers: [!Ref DependenciesLayer]
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref NovaModelId
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+              Resource: "*"
+
+  PlannerAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/agents/planner
+      Handler: app.handler
+      Timeout: 180
+      MemorySize: 1024
+      Layers: [!Ref DependenciesLayer]
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+              Resource: "*"
+
+  DamageEstimatorAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/agents/damage_estimator
+      Handler: app.handler
+      Timeout: 60
+      MemorySize: 1024
+      Layers: [!Ref DependenciesLayer]
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref NovaModelId
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+              Resource: "*"
+
+  LogisticsAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/agents/logistics
+      Handler: app.handler
+      Timeout: 120
+      MemorySize: 1024
+      Layers: [!Ref DependenciesLayer]
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+              Resource: "*"
+
+  CommunicationsAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/agents/communications
+      Handler: app.handler
+      Timeout: 120
+      MemorySize: 1024
+      Layers: [!Ref DependenciesLayer]
+      Environment:
+        Variables:
+          BEDROCK_MODEL_ID: !Ref BedrockModelId
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+              Resource: "*"
+
+  # ---------------------------------------------------------------------------
+  # THE DURABLE HERO: Lambda Durable Function orchestrator
+  # ---------------------------------------------------------------------------
+  OrchestratorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "df-rescue-orchestrator-${AWS::StackName}"
+      CodeUri: src/orchestrator
+      Handler: app.handler
+      Timeout: 900
+      MemorySize: 1024
+      Layers: [!Ref DependenciesLayer]
+      AutoPublishAlias: prod
+      DurableConfig:
+        ExecutionTimeout: 3600
+        RetentionPeriodInDays: 7
+      Environment:
+        Variables:
+          RESULTS_TABLE_NAME: !Ref ResultsTable
+          APPSYNC_HTTP_ENDPOINT: !GetAtt EventApi.Dns.Http
+          TRIAGE_AGENT_ARN:       !GetAtt TriageAgentFunction.Arn
+          GEOCODE_TOOL_ARN:       !GetAtt GeocodeToolFunction.Arn
+          WEATHER_TOOL_ARN:       !GetAtt WeatherToolFunction.Arn
+          POPULATION_TOOL_ARN:    !GetAtt PopulationToolFunction.Arn
+          HISTORY_AGENT_ARN:      !GetAtt HistoryAgentFunction.Arn
+          RESOURCES_TOOL_ARN:     !GetAtt ResourcesToolFunction.Arn
+          DAMAGE_ESTIMATOR_ARN:   !GetAtt DamageEstimatorAgentFunction.Arn
+          PLANNER_AGENT_ARN:      !GetAtt PlannerAgentFunction.Arn
+          LOGISTICS_AGENT_ARN:    !GetAtt LogisticsAgentFunction.Arn
+          COMMUNICATIONS_AGENT_ARN: !GetAtt CommunicationsAgentFunction.Arn
+      Policies:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicDurableExecutionRolePolicy
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ResultsTable
+        - Statement:
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource:
+                - !GetAtt TriageAgentFunction.Arn
+                - !Sub "${TriageAgentFunction.Arn}:*"
+                - !GetAtt GeocodeToolFunction.Arn
+                - !Sub "${GeocodeToolFunction.Arn}:*"
+                - !GetAtt WeatherToolFunction.Arn
+                - !Sub "${WeatherToolFunction.Arn}:*"
+                - !GetAtt PopulationToolFunction.Arn
+                - !Sub "${PopulationToolFunction.Arn}:*"
+                - !GetAtt HistoryAgentFunction.Arn
+                - !Sub "${HistoryAgentFunction.Arn}:*"
+                - !GetAtt ResourcesToolFunction.Arn
+                - !Sub "${ResourcesToolFunction.Arn}:*"
+                - !GetAtt PlannerAgentFunction.Arn
+                - !Sub "${PlannerAgentFunction.Arn}:*"
+                - !GetAtt DamageEstimatorAgentFunction.Arn
+                - !Sub "${DamageEstimatorAgentFunction.Arn}:*"
+                - !GetAtt LogisticsAgentFunction.Arn
+                - !Sub "${LogisticsAgentFunction.Arn}:*"
+                - !GetAtt CommunicationsAgentFunction.Arn
+                - !Sub "${CommunicationsAgentFunction.Arn}:*"
+            # Publish to AppSync Events via IAM.
+            # NOTE: AppSync Events uses the DNS-embedded ID (EventApi.ApiId is the
+            # management-plane ID; Dns.Http embeds a different events-plane ID).
+            # Wildcard on this account/region is safe — the channel namespace
+            # is the real security boundary.
+            - Effect: Allow
+              Action: appsync:EventPublish
+              Resource: !Sub "arn:aws:appsync:${AWS::Region}:${AWS::AccountId}:apis/*"
+
+  # ---------------------------------------------------------------------------
+  # API Gateway — POST /incidents directly invokes the durable orchestrator.
+  # No intake Lambda. API Gateway sets X-Amz-Invocation-Type: Event (async)
+  # and X-Amz-Durable-Execution-Name from the client-supplied incidentId.
+  #
+  # The client generates the UUID before POSTing so it can subscribe to the
+  # AppSync channel for that incidentId before the workflow even starts.
+  # ---------------------------------------------------------------------------
+  IncidentsApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: Prod
+      Cors:
+        AllowMethods: "'POST,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization,x-incident-id'"
+        AllowOrigin: "'*'"
+        AllowCredentials: false
+      Auth:
+        DefaultAuthorizer: CognitoAuthorizer
+        AddDefaultAuthorizerToCorsPreflight: false
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt UserPool.Arn
+      DefinitionBody:
+        openapi: "3.0.1"
+        info:
+          title: df-rescue-api
+          version: "1.0"
+        paths:
+          /incidents:
+            post:
+              security:
+                - CognitoAuthorizer: []
+              parameters:
+                - name: x-incident-id
+                  in: header
+                  required: true
+                  schema:
+                    type: string
+              x-amazon-apigateway-integration:
+                type: aws
+                httpMethod: POST
+                # Invoke the durable orchestrator alias directly
+                uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${OrchestratorFunction.Alias}/invocations"
+                # Fire-and-forget async invocation
+                requestParameters:
+                  integration.request.header.X-Amz-Invocation-Type: "'Event'"
+                  integration.request.header.X-Amz-Durable-Execution-Name: "method.request.header.x-incident-id"
+                passthroughBehavior: when_no_match
+                requestTemplates:
+                  application/json: |
+                    {
+                      "incidentId": "$input.path('$.incidentId')",
+                      "report": "$util.escapeJavaScript($input.path('$.report'))"
+                    }
+                responses:
+                  default:
+                    statusCode: "202"
+                    responseParameters:
+                      method.response.header.Access-Control-Allow-Origin: "'*'"
+                    responseTemplates:
+                      application/json: |
+                        {"status": "ACCEPTED"}
+              responses:
+                "202":
+                  description: Accepted
+                  headers:
+                    Access-Control-Allow-Origin:
+                      schema:
+                        type: string
+
+          /incidents/{incidentId}/respond:
+            post:
+              security:
+                - CognitoAuthorizer: []
+              parameters:
+                - name: incidentId
+                  in: path
+                  required: true
+                  schema:
+                    type: string
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${RespondFunction.Arn}/invocations"
+                passthroughBehavior: when_no_match
+              responses:
+                "200":
+                  description: Resumed
+
+  # Respond Lambda — receives clarification answers and resumes durable workflow
+  RespondFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/api/respond
+      Handler: app.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - lambda:SendDurableExecutionCallbackSuccess
+                - lambda:SendDurableExecutionCallbackFailure
+              Resource: "*"
+
+  ApiGatewayRespondPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt RespondFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${IncidentsApi}/*/POST/incidents/*/respond"
+
+  # Permission for API Gateway to invoke the orchestrator alias
+  ApiGatewayOrchestratorPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref OrchestratorFunction.Alias
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${IncidentsApi}/*/POST/incidents"
+
+
+Outputs:
+  ApiBaseUrl:
+    Description: REST API base URL for POST /incidents.
+    Value: !Sub "https://${IncidentsApi}.execute-api.${AWS::Region}.amazonaws.com/Prod"
+  AppSyncHttpEndpoint:
+    Description: AppSync Events HTTP endpoint (publish from Lambda).
+    Value: !GetAtt EventApi.Dns.Http
+  AppSyncRealtimeEndpoint:
+    Description: AppSync Events WebSocket endpoint (subscribe from browser).
+    Value: !GetAtt EventApi.Dns.Realtime
+  AppSyncApiId:
+    Description: AppSync Event API ID.
+    Value: !GetAtt EventApi.ApiId
+  UserPoolId:
+    Description: Cognito User Pool ID.
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito App Client ID.
+    Value: !Ref UserPoolClient
+  OrchestratorFunctionArn:
+    Description: The durable Lambda orchestrator ARN (alias).
+    Value: !Ref OrchestratorFunction.Alias
+  ReferenceTableName:
+    Value: !Ref ReferenceTable
+  ResultsTableName:
+    Value: !Ref ResultsTable

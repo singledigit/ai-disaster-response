@@ -1,0 +1,5 @@
+# Strands Agents SDK + Bedrock model provider + Lambda Durable Execution SDK.
+# Installed into the Lambda layer at build time (sam build).
+strands-agents>=0.1.0
+boto3>=1.35.0
+aws-durable-execution-sdk-python>=1.5.0
