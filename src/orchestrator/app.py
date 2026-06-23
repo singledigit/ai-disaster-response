@@ -1,8 +1,8 @@
 """Durable orchestrator — THE HERO.
 
 A single Lambda using the AWS Durable Execution SDK. The runtime checkpoints
-every context.step() and context.parallel() — the workflow survives timeouts,
-cold starts, and crashes without a state machine file.
+every context.invoke(), context.step(), and context.parallel() — the workflow
+survives timeouts, cold starts, and crashes without a state machine file.
 
 Real-time progress is pushed to the browser via AppSync Events (IAM-signed
 HTTP POST to the Events endpoint). No polling. No status Lambda.
@@ -15,14 +15,19 @@ import time
 import urllib.request
 
 import boto3
-from botocore.config import Config as BotocoreConfig
 from aws_durable_execution_sdk_python import (
     DurableContext,
     durable_execution,
     durable_step,
     StepContext,
 )
-from aws_durable_execution_sdk_python.config import Duration, ParallelConfig, StepConfig, StepSemantics, WaitForCallbackConfig
+from aws_durable_execution_sdk_python.config import (
+    Duration,
+    InvokeConfig,
+    ParallelConfig,
+    StepConfig,
+    WaitForCallbackConfig,
+)
 from aws_durable_execution_sdk_python.exceptions import CallbackError
 from aws_durable_execution_sdk_python.retries import RetryStrategyConfig, create_retry_strategy, JitterStrategy
 from botocore.auth import SigV4Auth
@@ -34,21 +39,17 @@ log = logging.getLogger()
 log.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
 
 RESULTS_TABLE   = os.environ["RESULTS_TABLE_NAME"]
-APPSYNC_HOST    = os.environ["APPSYNC_HTTP_ENDPOINT"]   # e.g. abc123.appsync-api.us-west-2.amazonaws.com
+APPSYNC_HOST    = os.environ["APPSYNC_HTTP_ENDPOINT"]
 APPSYNC_URL     = f"https://{APPSYNC_HOST}/event"
 AWS_REGION      = os.environ.get("AWS_REGION", "us-west-2")
 
-ddb    = boto3.resource("dynamodb")
-table  = ddb.Table(RESULTS_TABLE)
-# read_timeout must exceed the longest Lambda timeout (Logistics/Communications = 120s,
-# Planner = 180s). Set to 200s so no agent invocation is dropped by the client.
-_lam   = boto3.client("lambda", config=BotocoreConfig(read_timeout=200))
+ddb   = boto3.resource("dynamodb")
+table = ddb.Table(RESULTS_TABLE)
 
 # Botocore session cached at module level — credentials fetched once per container.
 _botocore_session = botocore_session.Session()
 
 # Retry strategy for durable steps — exponential backoff with full jitter.
-# Covers transient Lambda throttles and network blips.
 _STEP_RETRY = create_retry_strategy(RetryStrategyConfig(
     max_attempts=3,
     initial_delay=Duration.from_seconds(2),
@@ -58,13 +59,12 @@ _STEP_RETRY = create_retry_strategy(RetryStrategyConfig(
 ))
 _STEP_CONFIG = StepConfig(retry_strategy=_STEP_RETRY)
 
-# LLM steps are non-idempotent — a checkpoint crash between LLM response and
-# checkpoint write would re-invoke Bedrock and bill twice. AT_MOST_ONCE_PER_RETRY
-# skips re-execution within the same retry attempt if the step already ran.
-_LLM_STEP_CONFIG = StepConfig(
-    retry_strategy=_STEP_RETRY,
-    step_semantics=StepSemantics.AT_MOST_ONCE_PER_RETRY,
-)
+# Invoke config for tool Lambdas — deterministic, generous timeout.
+_TOOL_INVOKE_CONFIG = InvokeConfig(timeout=Duration.from_seconds(120))
+
+# Invoke config for agent Lambdas — LLM calls, longer timeout.
+_AGENT_INVOKE_CONFIG = InvokeConfig(timeout=Duration.from_seconds(300))
+
 
 # ---------------------------------------------------------------------------
 # AppSync Events publish helper (IAM SigV4)
@@ -138,100 +138,8 @@ def _save_result(incident_id: str, report: str, status: str,
 
 
 # ---------------------------------------------------------------------------
-# Durable steps — each is checkpointed by the SDK
+# Durable step — AppSync publish with deterministic idempotency key
 # ---------------------------------------------------------------------------
-def _invoke(fn_arn: str, payload: dict) -> dict:
-    resp = _lam.invoke(
-        FunctionName=fn_arn,
-        InvocationType="RequestResponse",
-        Payload=json.dumps(payload).encode(),
-    )
-    body = resp["Payload"].read()
-    result = json.loads(body)
-    if resp.get("FunctionError"):
-        raise RuntimeError(f"Lambda {fn_arn} failed: {result}")
-    return result
-
-
-@durable_step
-def step_triage(step_ctx: StepContext, fn_arn: str, incident_id: str, report: str) -> dict:
-    return _invoke(fn_arn, {"incidentId": incident_id, "report": report})
-
-
-@durable_step
-def step_geocode(step_ctx: StepContext, fn_arn: str, location: str) -> dict:
-    return _invoke(fn_arn, {"location": location})
-
-
-@durable_step
-def step_weather(step_ctx: StepContext, fn_arn: str, state_code: str, county: str) -> dict:
-    return _invoke(fn_arn, {"stateCode": state_code, "area": county})
-
-
-@durable_step
-def step_population(step_ctx: StepContext, fn_arn: str, geo: dict, triage: dict) -> dict:
-    return _invoke(fn_arn, {
-        "stateFips":    geo.get("stateFips"),
-        "countyFips":   geo.get("countyFips"),
-        "placeFips":    geo.get("placeFips"),
-        "place":        geo.get("place"),
-        "disasterType": triage.get("disasterType"),
-        "severity":     triage.get("severity"),
-    })
-
-
-@durable_step
-def step_history(step_ctx: StepContext, fn_arn: str, triage: dict, geo: dict) -> dict:
-    return _invoke(fn_arn, {
-        "disasterType": triage.get("disasterType"),
-        "stateCode":    geo.get("stateCode"),
-        "county":       geo.get("county"),
-        "place":        geo.get("place"),
-    })
-
-
-@durable_step
-def step_resources(step_ctx: StepContext, fn_arn: str, triage: dict, population: dict) -> dict:
-    return _invoke(fn_arn, {
-        "disasterType":      triage.get("disasterType"),
-        "affectedPopulation": population.get("affectedPopulation"),
-        "severity":          triage.get("severity"),
-    })
-
-
-@durable_step
-def step_damage(step_ctx: StepContext, fn_arn: str, triage: dict, geo: dict, population: dict) -> dict:
-    return _invoke(fn_arn, {"triage": triage, "geo": geo, "population": population})
-
-
-@durable_step
-def step_plan(step_ctx: StepContext, fn_arn: str, report: str, triage: dict,
-              geo: dict, weather: dict, population: dict, history: dict,
-              resources: dict, damage: dict) -> dict:
-    return _invoke(fn_arn, {
-        "report": report, "triage": triage, "geo": geo,
-        "weather": weather, "population": population,
-        "history": history, "resources": resources, "damage": damage,
-    })
-
-
-@durable_step
-def step_logistics(step_ctx: StepContext, fn_arn: str, triage: dict, geo: dict,
-                   population: dict, resources: dict, plan: dict) -> dict:
-    return _invoke(fn_arn, {
-        "triage": triage, "geo": geo, "population": population,
-        "resources": resources, "plan": plan,
-    })
-
-
-@durable_step
-def step_communications(step_ctx: StepContext, fn_arn: str, triage: dict, geo: dict,
-                        population: dict, plan: dict) -> dict:
-    return _invoke(fn_arn, {
-        "triage": triage, "geo": geo, "population": population, "plan": plan,
-    })
-
-
 @durable_step
 def step_push(step_ctx: StepContext, incident_id: str, phase: str,
               status: str = "RUNNING", **fields) -> None:
@@ -280,7 +188,12 @@ def handler(event: dict, context: DurableContext) -> dict:
     try:
         # Step 1: Triage
         context.step(step_push(incident_id, "triage"), config=_STEP_CONFIG)
-        triage = context.step(step_triage(arns["triage"], incident_id, report), config=_LLM_STEP_CONFIG)
+        triage = context.invoke(
+            function_name=arns["triage"],
+            payload={"incidentId": incident_id, "report": report},
+            name="triage",
+            config=_AGENT_INVOKE_CONFIG,
+        )
 
         # Step 1b: Clarification (optional) — suspend and wait for user answers
         if triage.get("clarificationNeeded"):
@@ -304,7 +217,12 @@ def handler(event: dict, context: DurableContext) -> dict:
                     triage["disasterType"] = answers["disasterType"]
                 if answers.get("severity"):
                     augmented_report = f"{report}\nAdditional context: {answers['severity']}"
-                    triage2 = context.step(step_triage(arns["triage"], incident_id, augmented_report), config=_LLM_STEP_CONFIG)
+                    triage2 = context.invoke(
+                        function_name=arns["triage"],
+                        payload={"incidentId": incident_id, "report": augmented_report},
+                        name="triage-clarified",
+                        config=_AGENT_INVOKE_CONFIG,
+                    )
                     triage["severity"] = triage2.get("severity", "moderate")
                 triage["clarificationAnswers"] = answers
                 triage["clarificationNeeded"] = False
@@ -315,7 +233,12 @@ def handler(event: dict, context: DurableContext) -> dict:
         context.step(step_push(incident_id, "geocode", triage=triage), config=_STEP_CONFIG)
 
         # Step 2: Geocode
-        geo = context.step(step_geocode(arns["geocode"], triage["location"]), config=_STEP_CONFIG)
+        geo = context.invoke(
+            function_name=arns["geocode"],
+            payload={"location": triage["location"]},
+            name="geocode",
+            config=_TOOL_INVOKE_CONFIG,
+        )
         if not geo.get("stateCode") and triage.get("stateCode"):
             geo["stateCode"] = triage["stateCode"]
             geo["stateCodeSource"] = "triage-fallback"
@@ -324,13 +247,40 @@ def handler(event: dict, context: DurableContext) -> dict:
 
         # Step 3: Parallel intel gather
         def fetch_weather(ctx: DurableContext):
-            return ctx.step(step_weather(arns["weather"], geo.get("stateCode", ""), geo.get("county", "")), config=_STEP_CONFIG)
+            return ctx.invoke(
+                function_name=arns["weather"],
+                payload={"stateCode": geo.get("stateCode", ""), "area": geo.get("county", "")},
+                name="weather",
+                config=_TOOL_INVOKE_CONFIG,
+            )
 
         def fetch_population(ctx: DurableContext):
-            return ctx.step(step_population(arns["population"], geo, triage), config=_STEP_CONFIG)
+            return ctx.invoke(
+                function_name=arns["population"],
+                payload={
+                    "stateFips":    geo.get("stateFips"),
+                    "countyFips":   geo.get("countyFips"),
+                    "placeFips":    geo.get("placeFips"),
+                    "place":        geo.get("place"),
+                    "disasterType": triage.get("disasterType"),
+                    "severity":     triage.get("severity"),
+                },
+                name="population",
+                config=_TOOL_INVOKE_CONFIG,
+            )
 
         def fetch_history(ctx: DurableContext):
-            return ctx.step(step_history(arns["history"], triage, geo), config=_LLM_STEP_CONFIG)
+            return ctx.invoke(
+                function_name=arns["history"],
+                payload={
+                    "disasterType": triage.get("disasterType"),
+                    "stateCode":    geo.get("stateCode"),
+                    "county":       geo.get("county"),
+                    "place":        geo.get("place"),
+                },
+                name="history",
+                config=_AGENT_INVOKE_CONFIG,
+            )
 
         intel = context.parallel(
             [fetch_weather, fetch_population, fetch_history],
@@ -345,10 +295,24 @@ def handler(event: dict, context: DurableContext) -> dict:
 
         # Step 4: Resources + Damage Estimator in parallel
         def fetch_resources(ctx: DurableContext):
-            return ctx.step(step_resources(arns["resources"], triage, population), config=_STEP_CONFIG)
+            return ctx.invoke(
+                function_name=arns["resources"],
+                payload={
+                    "disasterType":       triage.get("disasterType"),
+                    "affectedPopulation": population.get("affectedPopulation"),
+                    "severity":           triage.get("severity"),
+                },
+                name="resources",
+                config=_TOOL_INVOKE_CONFIG,
+            )
 
         def fetch_damage(ctx: DurableContext):
-            return ctx.step(step_damage(arns["damage"], triage, geo, population), config=_LLM_STEP_CONFIG)
+            return ctx.invoke(
+                function_name=arns["damage"],
+                payload={"triage": triage, "geo": geo, "population": population},
+                name="damage",
+                config=_AGENT_INVOKE_CONFIG,
+            )
 
         resource_intel = context.parallel(
             [fetch_resources, fetch_damage],
@@ -363,10 +327,17 @@ def handler(event: dict, context: DurableContext) -> dict:
                                resources=resources, damage=damage),
                      config=_STEP_CONFIG)
 
-        # Step 5: Plan (now has damage estimate as input)
-        plan = context.step(step_plan(
-            arns["planner"], report, triage, geo, weather, population, history, resources, damage
-        ), config=_LLM_STEP_CONFIG)
+        # Step 5: Planner
+        plan = context.invoke(
+            function_name=arns["planner"],
+            payload={
+                "report": report, "triage": triage, "geo": geo,
+                "weather": weather, "population": population,
+                "history": history, "resources": resources, "damage": damage,
+            },
+            name="planner",
+            config=_AGENT_INVOKE_CONFIG,
+        )
 
         context.step(step_push(incident_id, "finalizing",
                                triage=triage, geo=geo,
@@ -376,12 +347,26 @@ def handler(event: dict, context: DurableContext) -> dict:
 
         # Step 6: Logistics + Communications in parallel
         def fetch_logistics(ctx: DurableContext):
-            return ctx.step(step_logistics(arns["logistics"], triage, geo, population, resources, plan),
-                            config=_LLM_STEP_CONFIG)
+            return ctx.invoke(
+                function_name=arns["logistics"],
+                payload={
+                    "triage": triage, "geo": geo, "population": population,
+                    "resources": resources, "plan": plan,
+                },
+                name="logistics",
+                config=_AGENT_INVOKE_CONFIG,
+            )
 
         def fetch_communications(ctx: DurableContext):
-            return ctx.step(step_communications(arns["communications"], triage, geo, population, plan),
-                            config=_LLM_STEP_CONFIG)
+            return ctx.invoke(
+                function_name=arns["communications"],
+                payload={
+                    "triage": triage, "geo": geo,
+                    "population": population, "plan": plan,
+                },
+                name="communications",
+                config=_AGENT_INVOKE_CONFIG,
+            )
 
         output_intel = context.parallel(
             [fetch_logistics, fetch_communications],
